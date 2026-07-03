@@ -1,0 +1,7 @@
+[configuration]
+entry_symbol = "hw_video_player_library_init"
+compatibility_minimum = "4.5"
+
+[libraries]
+windows.debug.x86_64 = "res://addons/hw_video_player/bin/windows-x86_64/hw_video_player.windows.debug.x86_64.dll"
+windows.release.x86_64 = "res://addons/hw_video_player/bin/windows-x86_64/hw_video_player.windows.release.x86_64.dll"

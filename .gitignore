@@ -1,0 +1,12 @@
+# Binaries and FFmpeg runtime DLLs
+bin/
+
+# SCons build database
+.sconsign.dblite
+
+# Build artifacts
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
