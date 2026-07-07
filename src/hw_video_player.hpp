@@ -20,6 +20,9 @@ class HWVideoPlayer : public Control {
 	bool loop = false;
 	bool prefer_hardware = true;
 	bool keep_aspect = true;
+	bool first_frame = false;
+	bool finished_emitted = false;
+	float speed_scale = 1.0f;
 	double image_build_ms = 0.0;
 	double texture_upload_ms = 0.0;
 	double displayed_fps = 0.0;
@@ -52,6 +55,9 @@ public:
 
 	void set_keep_aspect(bool enabled);
 	bool get_keep_aspect() const;
+
+	void set_speed_scale(float scale);
+	float get_speed_scale() const;
 
 	void open(const String &path);
 	void play();

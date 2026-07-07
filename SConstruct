@@ -6,7 +6,7 @@ opts.Add("ffmpeg_path", "Path to FFmpeg shared build", os.environ.get("FFMPEG_PA
 opts.Add(EnumVariable("target", "Build target", "template_debug", ["editor", "template_debug", "template_release"]))
 opts.Add(EnumVariable("platform", "Target platform", "windows", ["windows"]))
 opts.Add(EnumVariable("arch", "CPU architecture", "x86_64", ["x86_64"]))
-opts.Add(BoolVariable("dev_build", "Enable development diagnostics", True))
+opts.Add(BoolVariable("dev_build", "Enable development diagnostics", False))
 
 env = Environment(ENV=os.environ)
 opts.Update(env)

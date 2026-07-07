@@ -39,7 +39,13 @@ bool FFmpegDecoder::open(const std::string &path, bool prefer_hardware) {
 	abort_requested = false;
 	paused = false;
 	playing = false;
-	playback_clock = 0.0;
+	finished = false;
+	frame_duration = 1.0 / 30.0;
+	decoded_frame_index = 0;
+	last_decoded_frame_time = 0.0;
+	read_eof = false;
+	sent_flush_packet = false;
+	set_playback_position_locked(0.0);
 	stats = DecoderStats();
 	stats_window_started_at = std::chrono::steady_clock::now();
 	stats_window_frames = 0;
@@ -86,6 +92,8 @@ void FFmpegDecoder::close() {
 	opened = false;
 	playing = false;
 	paused = false;
+	read_eof = false;
+	sent_flush_packet = false;
 	clear_queues();
 	teardown_ffmpeg();
 }
@@ -94,18 +102,13 @@ void FFmpegDecoder::play() {
 	if (!opened) {
 		return;
 	}
-	{
-		std::lock_guard<std::mutex> lock(state_mutex);
-		playback_started_position = playback_clock.load();
-		playback_started_at = std::chrono::steady_clock::now();
-	}
+	finished = false;
 	paused = false;
 	playing = true;
 	state_cv.notify_all();
 }
 
 void FFmpegDecoder::pause() {
-	playback_clock = get_clock();
 	paused = true;
 }
 
@@ -115,6 +118,7 @@ void FFmpegDecoder::stop() {
 	}
 	playing = false;
 	paused = false;
+	finished = false;
 	seek(0.0);
 }
 
@@ -124,7 +128,6 @@ void FFmpegDecoder::seek(double seconds) {
 	}
 
 	std::lock_guard<std::mutex> ffmpeg_lock(ffmpeg_mutex);
-	std::lock_guard<std::mutex> lock(state_mutex);
 	int64_t timestamp = static_cast<int64_t>(seconds / av_q2d(video_time_base));
 	av_seek_frame(format_ctx, video_stream_index, timestamp, AVSEEK_FLAG_BACKWARD);
 	if (video_ctx) {
@@ -133,9 +136,15 @@ void FFmpegDecoder::seek(double seconds) {
 	if (audio_ctx) {
 		avcodec_flush_buffers(audio_ctx);
 	}
-	playback_clock = std::max(0.0, seconds);
-	playback_started_position = playback_clock.load();
-	playback_started_at = std::chrono::steady_clock::now();
+	read_eof = false;
+	sent_flush_packet = false;
+	decoded_frame_index = 0;
+	{
+		std::lock_guard<std::mutex> lock(state_mutex);
+		last_decoded_frame_time = std::max(0.0, seconds);
+	}
+	set_playback_position_locked(std::max(0.0, seconds));
+	finished = false;
 	clear_queues();
 	state_cv.notify_all();
 }
@@ -154,10 +163,11 @@ bool FFmpegDecoder::pop_frame(VideoFrame &frame) {
 	return true;
 }
 
-bool FFmpegDecoder::pop_frame_for_time(double clock_seconds, VideoFrame &frame) {
+bool FFmpegDecoder::pop_frame_for_position(VideoFrame &frame) {
+	const double position = get_playback_position();
 	std::lock_guard<std::mutex> lock(frame_mutex);
 	bool found = false;
-	while (!ready_frames.empty() && ready_frames.front().pts_seconds <= clock_seconds + 0.015) {
+	while (!ready_frames.empty() && ready_frames.front().pts_seconds <= position) {
 		frame = std::move(ready_frames.front());
 		ready_frames.pop_front();
 		found = true;
@@ -188,13 +198,30 @@ bool FFmpegDecoder::is_playing() const {
 	return playing && !paused;
 }
 
-double FFmpegDecoder::get_clock() const {
-	if (!playing || paused) {
-		return playback_clock;
+bool FFmpegDecoder::is_finished() const {
+	return finished;
+}
+
+void FFmpegDecoder::update(double p_delta) {
+	if (playing && !paused) {
+		std::lock_guard<std::mutex> lock(state_mutex);
+		playback_position += p_delta;
 	}
+}
+
+double FFmpegDecoder::get_playback_position() const {
 	std::lock_guard<std::mutex> lock(state_mutex);
-	double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - playback_started_at).count();
-	return playback_started_position + elapsed;
+	return playback_position;
+}
+
+double FFmpegDecoder::get_end_position() const {
+	std::lock_guard<std::mutex> lock(state_mutex);
+	return last_decoded_frame_time + frame_duration;
+}
+
+void FFmpegDecoder::mark_playback_complete() {
+	playing = false;
+	paused = false;
 }
 
 AVPixelFormat FFmpegDecoder::choose_hw_format(AVCodecContext *ctx, const AVPixelFormat *pix_fmts) {
@@ -223,6 +250,14 @@ bool FFmpegDecoder::open_video_stream(bool prefer_hardware) {
 	video_stream_index = result;
 	AVStream *stream = format_ctx->streams[video_stream_index];
 	video_time_base = stream->time_base;
+	if (stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0) {
+		frame_duration = av_q2d(av_inv_q(stream->avg_frame_rate));
+	} else if (stream->r_frame_rate.num > 0 && stream->r_frame_rate.den > 0) {
+		frame_duration = av_q2d(av_inv_q(stream->r_frame_rate));
+	}
+	if (frame_duration <= 0.0 || frame_duration > 1.0) {
+		frame_duration = 1.0 / 30.0;
+	}
 	info.codec_name = decoder && decoder->name ? decoder->name : "";
 
 	video_ctx = avcodec_alloc_context3(decoder);
@@ -321,6 +356,11 @@ void FFmpegDecoder::decode_loop() {
 			break;
 		}
 
+		if (finished) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			continue;
+		}
+
 		{
 			std::unique_lock<std::mutex> frame_lock(frame_mutex);
 			if (ready_frames.size() >= max_ready_frames) {
@@ -331,19 +371,38 @@ void FFmpegDecoder::decode_loop() {
 		}
 
 		int result = 0;
+		bool format_reached_eof = false;
+		bool decoder_drained = false;
 		{
 			std::lock_guard<std::mutex> ffmpeg_lock(ffmpeg_mutex);
-			result = av_read_frame(format_ctx, packet);
+			if (read_eof) {
+				if (!sent_flush_packet) {
+					result = avcodec_send_packet(video_ctx, nullptr);
+					sent_flush_packet = true;
+					if (result < 0 && result != AVERROR_EOF) {
+						set_error("avcodec_send_packet flush failed: " + ffmpeg_error(result));
+						finished = true;
+					}
+				}
+				decoder_drained = receive_video_frames();
+				if (result != AVERROR_EOF) {
+					result = decoder_drained ? AVERROR_EOF : AVERROR(EAGAIN);
+				}
+			} else {
+				result = av_read_frame(format_ctx, packet);
+				format_reached_eof = result == AVERROR_EOF;
+			}
 			if (result >= 0) {
 				decode_packet(packet);
 			}
 		}
-		if (result == AVERROR_EOF) {
-			if (looping) {
-				seek(0.0);
-				continue;
-			}
-			playing = false;
+		if (format_reached_eof) {
+			read_eof = true;
+			continue;
+		}
+
+		if (decoder_drained) {
+			finished = true;
 			continue;
 		}
 
@@ -367,15 +426,22 @@ void FFmpegDecoder::decode_packet(AVPacket *pkt) {
 	}
 }
 
-void FFmpegDecoder::receive_video_frames() {
+bool FFmpegDecoder::receive_video_frames() {
 	while (true) {
+		{
+			std::lock_guard<std::mutex> lock(frame_mutex);
+			if (ready_frames.size() >= max_ready_frames) {
+				return false;
+			}
+		}
+
 		int result = avcodec_receive_frame(video_ctx, receive_frame);
 		if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
-			break;
+			return result == AVERROR_EOF;
 		}
 		if (result < 0) {
 			set_error("avcodec_receive_frame failed: " + ffmpeg_error(result));
-			break;
+			return true;
 		}
 
 		VideoFrame frame;
@@ -393,6 +459,7 @@ bool FFmpegDecoder::convert_video_frame(AVFrame *frame, VideoFrame &out_frame) {
 	auto decode_start = std::chrono::steady_clock::now();
 	double transfer_ms = 0.0;
 	double sws_ms = 0.0;
+	const double frame_time = get_frame_time(frame, decoded_frame_index);
 	AVFrame *source = frame;
 	if (info.using_hardware && frame->format == hw_pix_fmt) {
 		av_frame_unref(software_frame);
@@ -444,10 +511,32 @@ bool FFmpegDecoder::convert_video_frame(AVFrame *frame, VideoFrame &out_frame) {
 		return false;
 	}
 
-	int64_t timestamp = source->best_effort_timestamp != AV_NOPTS_VALUE ? source->best_effort_timestamp : source->pts;
-	out_frame.pts_seconds = timestamp == AV_NOPTS_VALUE ? playback_clock.load() : timestamp * av_q2d(video_time_base);
+	out_frame.pts_seconds = frame_time;
+	decoded_frame_index++;
+	{
+		std::lock_guard<std::mutex> lock(state_mutex);
+		last_decoded_frame_time = frame_time;
+	}
 	update_decode_stats(elapsed_ms(decode_start), transfer_ms, sws_ms);
 	return true;
+}
+
+double FFmpegDecoder::get_frame_time(const AVFrame *frame, uint64_t fallback_index) const {
+	if (!frame) {
+		return static_cast<double>(fallback_index) * frame_duration;
+	}
+
+	int64_t timestamp = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
+	if (timestamp != AV_NOPTS_VALUE) {
+		return timestamp * av_q2d(video_time_base);
+	}
+
+	return static_cast<double>(fallback_index) * frame_duration;
+}
+
+void FFmpegDecoder::set_playback_position_locked(double seconds) {
+	std::lock_guard<std::mutex> lock(state_mutex);
+	playback_position = seconds;
 }
 
 void FFmpegDecoder::clear_queues() {

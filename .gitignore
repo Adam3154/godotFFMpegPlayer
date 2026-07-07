@@ -6,6 +6,7 @@ bin/
 
 # Build artifacts
 *.obj
+*.obj.import
 *.pdb
 *.ilk
 *.exp

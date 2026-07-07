@@ -27,6 +27,8 @@ void HWVideoPlayer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_prefer_hardware"), &HWVideoPlayer::get_prefer_hardware);
 	ClassDB::bind_method(D_METHOD("set_keep_aspect", "enabled"), &HWVideoPlayer::set_keep_aspect);
 	ClassDB::bind_method(D_METHOD("get_keep_aspect"), &HWVideoPlayer::get_keep_aspect);
+	ClassDB::bind_method(D_METHOD("set_speed_scale", "scale"), &HWVideoPlayer::set_speed_scale);
+	ClassDB::bind_method(D_METHOD("get_speed_scale"), &HWVideoPlayer::get_speed_scale);
 
 	ClassDB::bind_method(D_METHOD("open", "path"), &HWVideoPlayer::open);
 	ClassDB::bind_method(D_METHOD("play"), &HWVideoPlayer::play);
@@ -49,11 +51,19 @@ void HWVideoPlayer::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "loop"), "set_loop", "get_loop");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "prefer_hardware"), "set_prefer_hardware", "get_prefer_hardware");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "keep_aspect"), "set_keep_aspect", "get_keep_aspect");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "speed_scale", PROPERTY_HINT_RANGE, "0,4,0.001,or_greater"), "set_speed_scale", "get_speed_scale");
+
+	ADD_SIGNAL(MethodInfo("started"));
+	ADD_SIGNAL(MethodInfo("finished"));
+	ADD_SIGNAL(MethodInfo("looped"));
+	ADD_SIGNAL(MethodInfo("paused"));
+	ADD_SIGNAL(MethodInfo("stopped"));
+	ADD_SIGNAL(MethodInfo("seeked", PropertyInfo(Variant::FLOAT, "seconds")));
 }
 
 void HWVideoPlayer::_notification(int what) {
 	if (what == NOTIFICATION_READY) {
-		set_process(true);
+		set_process_internal(true);
 		if (autoplay && !source_path.is_empty()) {
 			open(source_path);
 			play();
@@ -61,27 +71,32 @@ void HWVideoPlayer::_notification(int what) {
 		return;
 	}
 
-	if (what == NOTIFICATION_PROCESS) {
+	if (what == NOTIFICATION_INTERNAL_PROCESS) {
 		if (!decoder || !decoder->is_open()) {
 			return;
 		}
 
+		double delta = first_frame ? 0.0 : get_process_delta_time() * speed_scale;
+		first_frame = false;
+		decoder->update(delta);
+
 		hwvp::VideoFrame frame;
-		const double clock = decoder->get_clock();
-		bool got_frame = decoder->pop_frame_for_time(clock, frame);
+		bool got_frame = decoder->pop_frame_for_position(frame);
 		if (!got_frame && decoder->is_playing()) {
 			underrun_frames++;
 		}
 
 		if (got_frame && frame.width > 0 && frame.height > 0 && !frame.rgba.empty()) {
+#ifdef HW_VIDEO_PLAYER_DEV
 			{
 				static int first_frame_log = 0;
 				if (first_frame_log < 3) {
-					UtilityFunctions::print(vformat("[HWVideoPlayer] frame #%d: %dx%d pts=%.3f clock=%.3f",
-						first_frame_log, frame.width, frame.height, frame.pts_seconds, clock));
+					UtilityFunctions::print(vformat("[HWVideoPlayer] frame #%d: %dx%d pts=%.3f pos=%.3f",
+						first_frame_log, frame.width, frame.height, frame.pts_seconds, decoder->get_playback_position()));
 					first_frame_log++;
 				}
 			}
+#endif
 			auto image_start = std::chrono::steady_clock::now();
 			PackedByteArray bytes;
 			bytes.resize(static_cast<int64_t>(frame.rgba.size()));
@@ -103,17 +118,34 @@ void HWVideoPlayer::_notification(int what) {
 			queue_redraw();
 		}
 
+		if (decoder->is_finished()) {
+			if (decoder->get_playback_position() >= decoder->get_end_position()) {
+				if (loop) {
+					emit_signal("looped");
+					decoder->mark_playback_complete();
+					decoder->seek(0.0);
+					decoder->play();
+				} else if (!finished_emitted) {
+					finished_emitted = true;
+					decoder->mark_playback_complete();
+					emit_signal("finished");
+				}
+			}
+		}
+
 		stats_window_seconds += get_process_delta_time();
 		if (stats_window_seconds >= 0.5) {
 			displayed_fps = displayed_frames / stats_window_seconds;
 			displayed_frames = 0;
 			stats_window_seconds = 0.0;
 		}
+#ifdef HW_VIDEO_PLAYER_DEV
 		log_window_seconds += get_process_delta_time();
 		if (log_window_seconds >= 1.0) {
 			UtilityFunctions::print(String("[HWVideoPlayer] ") + get_perf_text());
 			log_window_seconds = 0.0;
 		}
+#endif
 		return;
 	}
 
@@ -141,7 +173,9 @@ void HWVideoPlayer::_notification(int what) {
 
 HWVideoPlayer::HWVideoPlayer() {
 	decoder = std::make_unique<hwvp::FFmpegDecoder>();
+#ifdef HW_VIDEO_PLAYER_DEV
 	UtilityFunctions::print("[HWVideoPlayer] constructed");
+#endif
 }
 
 HWVideoPlayer::~HWVideoPlayer() {
@@ -194,6 +228,14 @@ bool HWVideoPlayer::get_keep_aspect() const {
 	return keep_aspect;
 }
 
+void HWVideoPlayer::set_speed_scale(float scale) {
+	speed_scale = std::max(0.0f, scale);
+}
+
+float HWVideoPlayer::get_speed_scale() const {
+	return speed_scale;
+}
+
 void HWVideoPlayer::open(const String &path) {
 	UtilityFunctions::print(vformat("[HWVideoPlayer] open called, path=%s, prefer_hardware=%d", path, (int)prefer_hardware));
 	source_path = path;
@@ -210,7 +252,7 @@ void HWVideoPlayer::open(const String &path) {
 
 	hwvp::DecoderInfo info = decoder->get_info();
 	if (ok) {
-		UtilityFunctions::print(vformat("[HWVideoPlayer] open OK — %dx%d, %.2fs, codec=%s, hw=%s",
+		UtilityFunctions::print(vformat("[HWVideoPlayer] open OK - %dx%d, %.2fs, codec=%s, hw=%s",
 			info.width, info.height, info.duration_seconds,
 			String(info.codec_name.c_str()),
 			info.using_hardware ? String(info.hardware_name.c_str()) : String("none")));
@@ -222,32 +264,44 @@ void HWVideoPlayer::open(const String &path) {
 void HWVideoPlayer::play() {
 	UtilityFunctions::print("[HWVideoPlayer] play() called");
 	if (!decoder) {
-		UtilityFunctions::print("[HWVideoPlayer] play() — decoder is null");
+		UtilityFunctions::print("[HWVideoPlayer] play() - decoder is null");
 		return;
 	}
 	if (!decoder->is_open() && !source_path.is_empty()) {
 		open(source_path);
 	}
 	decoder->play();
-	UtilityFunctions::print("[HWVideoPlayer] play() — decoder->play() done, is_playing=%d, is_open=%d",
-		(int)decoder->is_playing(), (int)decoder->is_open());
+	if (!decoder->is_playing()) {
+		UtilityFunctions::print("[HWVideoPlayer] play() - decoder is not open");
+		return;
+	}
+	first_frame = true;
+	finished_emitted = false;
+	emit_signal("started");
+	UtilityFunctions::print(vformat("[HWVideoPlayer] play() - decoder->play() done, is_playing=%d, is_open=%d",
+		(int)decoder->is_playing(), (int)decoder->is_open()));
 }
 
 void HWVideoPlayer::pause() {
 	if (decoder) {
 		decoder->pause();
+		emit_signal("paused");
 	}
 }
 
 void HWVideoPlayer::stop() {
 	if (decoder) {
 		decoder->stop();
+		finished_emitted = false;
+		emit_signal("stopped");
 	}
 }
 
 void HWVideoPlayer::seek(double seconds) {
 	if (decoder) {
 		decoder->seek(seconds);
+		finished_emitted = false;
+		emit_signal("seeked", seconds);
 	}
 }
 
@@ -260,7 +314,7 @@ bool HWVideoPlayer::is_open() const {
 }
 
 double HWVideoPlayer::get_position() const {
-	return decoder ? decoder->get_clock() : 0.0;
+	return decoder ? decoder->get_playback_position() : 0.0;
 }
 
 double HWVideoPlayer::get_duration() const {

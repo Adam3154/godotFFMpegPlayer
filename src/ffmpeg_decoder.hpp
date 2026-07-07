@@ -61,12 +61,16 @@ public:
 	void set_loop(bool loop);
 
 	bool pop_frame(VideoFrame &frame);
-	bool pop_frame_for_time(double clock_seconds, VideoFrame &frame);
+	bool pop_frame_for_position(VideoFrame &frame);
 	DecoderInfo get_info() const;
 	DecoderStats get_stats() const;
 	bool is_open() const;
 	bool is_playing() const;
-	double get_clock() const;
+	bool is_finished() const;
+	void update(double p_delta);
+	double get_playback_position() const;
+	double get_end_position() const;
+	void mark_playback_complete();
 
 private:
 	static AVPixelFormat choose_hw_format(AVCodecContext *ctx, const AVPixelFormat *pix_fmts);
@@ -76,8 +80,10 @@ private:
 	bool init_hw_device(AVHWDeviceType type);
 	void decode_loop();
 	void decode_packet(AVPacket *packet);
-	void receive_video_frames();
+	bool receive_video_frames();
 	bool convert_video_frame(AVFrame *frame, VideoFrame &out_frame);
+	double get_frame_time(const AVFrame *frame, uint64_t fallback_index) const;
+	void set_playback_position_locked(double seconds);
 	void clear_queues();
 	void set_error(const std::string &message);
 	void update_decode_stats(double decode_ms, double transfer_ms, double sws_ms);
@@ -104,6 +110,11 @@ private:
 	int audio_stream_index = -1;
 	AVRational video_time_base{};
 	AVPixelFormat hw_pix_fmt = AV_PIX_FMT_NONE;
+	double frame_duration = 1.0 / 30.0;
+	uint64_t decoded_frame_index = 0;
+	double last_decoded_frame_time = 0.0;
+	bool read_eof = false;
+	bool sent_flush_packet = false;
 
 	std::thread worker;
 	std::atomic<bool> abort_requested{ false };
@@ -111,9 +122,8 @@ private:
 	std::atomic<bool> playing{ false };
 	std::atomic<bool> paused{ false };
 	std::atomic<bool> looping{ false };
-	std::atomic<double> playback_clock{ 0.0 };
-	std::chrono::steady_clock::time_point playback_started_at{};
-	double playback_started_position = 0.0;
+	double playback_position = 0.0;
+	std::atomic<bool> finished{ false };
 
 	mutable std::mutex frame_mutex;
 	std::deque<VideoFrame> ready_frames;
